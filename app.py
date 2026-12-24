@@ -14,11 +14,13 @@ from Tools.LoadPixmap import LoadPixmap
 
 #Imports - standard Pyhton library
 import base64
+import colorsys
 import copy
 import json 
 import logging
 import math                     
 import os
+import re
 import string
 import urllib2
 
@@ -32,11 +34,10 @@ IMAGES_FILENAME = 'images'
 IMAGES_TEMP_FILENAME = '{}/temp'.format(IMAGES_FILENAME)
 IMAGES_TEMP_INTERCOM_IMAGE = '{}/intercom.jpg'.format(IMAGES_TEMP_FILENAME)
 STRUCTUR_FILENAME = 'LoxAPP3.json'
-IMAGE_TYPE_SVG = 'svg'
-IMAGE_TYPE_PNG = 'png'
 
-CONTROL_SWITCH_STATUS_ON = 'on'
-CONTROL_SWITCH_STATUS_OFF = 'off'
+CONTROL_STATUS_ON = 'on'
+CONTROL_STATUS_OFF = 'off'
+CONTROL_STATES = 'states'
 
 CONTROL_PUSHBUTTON_PULSE = 'pulse'
 
@@ -53,8 +54,6 @@ CONTROL_UPDOWNDIGITAL_PULSEDOWN = 'pulsedown'
 CONTROL_LEFTRIGHTDIGITAL_LEFT = 'pulseleft'
 CONTROL_LEFTRIGHTDIGITAL_RIGHT = 'pulseright'
 
-CONTROL_COLORPICKER_OFF_INDEX  = 0
-
 ENCODING_UTF8 = 'utf8'
 
 CONTROL_TYPE                      = 'type'
@@ -62,14 +61,18 @@ CONTROL_TYPE_SWITCH               = 'switch'
 CONTROL_TYPE_PUSHBUTTON           = 'pushbutton'
 CONTROL_TYPE_DIMMER               = 'dimmer'
 CONTROL_TYPE_JALOUSIE             = 'jalousie'
+CONTROL_TYPE_CENTRALJALOUSIE      = 'centraljalousie'
 CONTROL_TYPE_COLORPICKER          = 'colorpicker'
+CONTROL_TYPE_COLORPICKERV2        = 'colorpickerv2'
 CONTROL_TYPE_INFO_ONLY_ANALOG     = 'infoonlyanalog'
 CONTROL_TYPE_INFO_ONLY_DIGITAL    = 'infoonlydigital'
+CONTROL_TYPE_TEXTSTATE            = 'textstate'
 CONTROL_TYPE_FRONIUS              = 'fronius'
 CONTROL_TYPE_UP_DOWN_DIGITAL      = 'updowndigital'
 CONTROL_TYPE_LEFT_RIGHT_DIGITAL   = 'leftrightdigital'
 CONTROL_TYPE_INTERCOM             = 'intercom'
 CONTROL_TYPE_LIGHTCONTROLLER      = 'lightcontroller' 
+CONTROL_TYPE_LIGHTCONTROLLERV2    = 'lightcontrollerv2'
 
 STATUS_UPDATE_INTERVAL         = 1000 #1 Second
 
@@ -187,6 +190,7 @@ class IntercomImage(Pixmap):
 
 class Structur:
     def __init__(self, config_json_str):
+        self._logger = logging.getLogger('Structur')
         self.__config_json = json.loads(config_json_str)
         self.__control_factory = ControlFactory()
         self._controls = self.__get_controls()
@@ -221,11 +225,11 @@ class Structur:
         controls = []
         for control_uuid in self.__config_json['controls']:
             control = self.__config_json['controls'][control_uuid]
-            if str(control[CONTROL_TYPE]).lower() in [CONTROL_TYPE_SWITCH, CONTROL_TYPE_PUSHBUTTON, CONTROL_TYPE_DIMMER, CONTROL_TYPE_JALOUSIE, CONTROL_TYPE_INFO_ONLY_ANALOG, CONTROL_TYPE_INFO_ONLY_DIGITAL, CONTROL_TYPE_FRONIUS, CONTROL_TYPE_UP_DOWN_DIGITAL, CONTROL_TYPE_LEFT_RIGHT_DIGITAL, CONTROL_TYPE_LIGHTCONTROLLER, CONTROL_TYPE_INTERCOM]:
-                if(str(control[CONTROL_TYPE]).lower() == CONTROL_TYPE_LIGHTCONTROLLER):
+            if str(control[CONTROL_TYPE]).lower() in [CONTROL_TYPE_SWITCH, CONTROL_TYPE_PUSHBUTTON, CONTROL_TYPE_DIMMER, CONTROL_TYPE_JALOUSIE, CONTROL_TYPE_CENTRALJALOUSIE, CONTROL_TYPE_INFO_ONLY_ANALOG, CONTROL_TYPE_INFO_ONLY_DIGITAL, CONTROL_TYPE_TEXTSTATE, CONTROL_TYPE_FRONIUS, CONTROL_TYPE_UP_DOWN_DIGITAL, CONTROL_TYPE_LEFT_RIGHT_DIGITAL, CONTROL_TYPE_LIGHTCONTROLLER, CONTROL_TYPE_LIGHTCONTROLLERV2, CONTROL_TYPE_INTERCOM]:
+                if(str(control[CONTROL_TYPE]).lower() in [CONTROL_TYPE_LIGHTCONTROLLER, CONTROL_TYPE_LIGHTCONTROLLERV2]):
                      for sub_control_uuid in control['subControls']:
                         sub_control = control['subControls'][sub_control_uuid]
-                        if str(sub_control[CONTROL_TYPE]).lower() in [CONTROL_TYPE_SWITCH, CONTROL_TYPE_DIMMER]:  #TODO CONTROL_TYPE_COLORPICKER
+                        if str(sub_control[CONTROL_TYPE]).lower() in [CONTROL_TYPE_SWITCH, CONTROL_TYPE_DIMMER, CONTROL_TYPE_COLORPICKER, CONTROL_TYPE_COLORPICKERV2]:
                             controls.append(self.__control_factory.get_control(sub_control, control['room'], control['cat']))
                 else:
                     if(control.has_key('room')):
@@ -260,7 +264,7 @@ class Room:
     def __init__(self, uuid, name, image, default_rating, controls = [], cats = []):
         self.uuid = uuid
         self._name = name
-        self._image = image.replace(IMAGE_TYPE_SVG, IMAGE_TYPE_PNG)  #change "svg" to "png", because Enigma2 can only deal with png or jpeg
+        self._image = image
         self._default_rating = default_rating
         self._controls = controls
         self._cats = cats
@@ -273,7 +277,7 @@ class Room:
         png = LoadPixmap(image_filename)
    
         res = [()]
-        res.append(MultiContentEntryText(pos=(50, 13), size=(200, 50), text=self._name, flags=RT_HALIGN_LEFT))
+        res.append(MultiContentEntryText(pos=(60, 13), size=(200, 50), text=self._name, flags=RT_HALIGN_LEFT))
         res.append(MultiContentEntryPixmapAlphaBlend(pos = (10, 5), size = (40, 40), png = png))
         return res 
         
@@ -298,10 +302,10 @@ class Component:
         return None 
         
     def get_green_command(self):
-        return None
+        yield None
         
     def get_red_command(self):
-        return None
+        yield None
 
     def get_yellow_command(self):
         return None
@@ -326,16 +330,19 @@ class Control(Component):
         Component.__init__(self)
         self._name = json_control['name'].encode(ENCODING_UTF8)
         self._uuid_action = json_control['uuidAction']
-        if(json_control.has_key('states')):
-            self._states = json_control['states']
+        if(json_control.has_key(CONTROL_STATES)):
+            self._states = json_control[CONTROL_STATES]
         self._default_rating = json_control['defaultRating']
         self.room_uuid = room_uuid
         
         self.cat = cat_uuid
                     
     
-    def _get_command(self, value):
-        return "{}/{}".format(self._uuid_action, value)  
+    def _get_command(self, value, uuid_action = None):
+        uuidAction = uuid_action
+        if(uuid_action is None):
+            uuidAction = self._uuid_action
+        return "{}/{}".format(uuidAction, value)  
      
     def needs_images(self):
         return False
@@ -366,7 +373,7 @@ class Cat(Component):
         Component.__init__(self)
         self.uuid = uuid
         self._name = name
-        self._image = image.replace(IMAGE_TYPE_SVG, IMAGE_TYPE_PNG)  #change "svg" to "png", because Enigma2 can only deal with png or jpeg
+        self._image = image
         self._default_rating = default_rating
         self._controls = controls
 
@@ -384,9 +391,8 @@ class Cat(Component):
     
         res = [()]
         res.append(MultiContentEntryText(pos = (0, 0), size = (control_list_width, 50), backcolor = int(COLOR_HEX_BLACK,16), backcolor_sel = int(COLOR_HEX_BLACK,16)))
-        res.append(MultiContentEntryText(pos = (50, 13), size = (control_list_width-50, 50), flags = RT_HALIGN_LEFT, text = self._name, backcolor = int(COLOR_HEX_BLACK,16), backcolor_sel = int(COLOR_HEX_BLACK,16)))
-        res.append(MultiContentEntryPixmapAlphaBlend(pos = (10, 5), size = (40, 40), png = png))
-
+        res.append(MultiContentEntryText(pos = (0, 13), size = (control_list_width-50, 50), flags = RT_HALIGN_LEFT, text = self._name, backcolor = int(COLOR_HEX_BLACK,16), backcolor_sel = int(COLOR_HEX_BLACK,16)))
+       
         components.append(res)
 
 
@@ -402,37 +408,49 @@ class Cat(Component):
     
 class ControlFactory:        
     def get_control(self, json_control, room_uuid, cat_uuid):     
-        if(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_SWITCH):
+        
+        control_type = str(json_control[CONTROL_TYPE]).lower()
+        
+        if(control_type == CONTROL_TYPE_SWITCH):
             return Switch(json_control, room_uuid, cat_uuid)
             
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_PUSHBUTTON):
+        elif(control_type == CONTROL_TYPE_PUSHBUTTON):
             return PushButton(json_control, room_uuid, cat_uuid)
                 
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_DIMMER):
+        elif(control_type == CONTROL_TYPE_DIMMER):
             return Dimmer(json_control, room_uuid, cat_uuid)        
                 
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_JALOUSIE):
+        elif(control_type == CONTROL_TYPE_JALOUSIE):
             return Jalousie(json_control, room_uuid, cat_uuid)
+        
+        elif(control_type == CONTROL_TYPE_CENTRALJALOUSIE):
+            return CentralJalousie(json_control, room_uuid, cat_uuid)
             
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_UP_DOWN_DIGITAL):
+        elif(control_type == CONTROL_TYPE_UP_DOWN_DIGITAL):
             return UpDownDigital(json_control, room_uuid, cat_uuid)
             
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_LEFT_RIGHT_DIGITAL):
+        elif(control_type == CONTROL_TYPE_LEFT_RIGHT_DIGITAL):
             return LeftRightDigital(json_control, room_uuid, cat_uuid)
         
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_COLORPICKER):
+        elif(control_type == CONTROL_TYPE_COLORPICKER):
             return ColorPicker(json_control, room_uuid, cat_uuid)
             
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_INFO_ONLY_ANALOG):
+        elif(control_type == CONTROL_TYPE_COLORPICKERV2):
+            return ColorPicker2(json_control, room_uuid, cat_uuid)
+        
+        elif(control_type == CONTROL_TYPE_INFO_ONLY_ANALOG):
             return InfoOnlyAnalog(json_control, room_uuid, cat_uuid)
          
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_INFO_ONLY_DIGITAL):
+        elif(control_type == CONTROL_TYPE_INFO_ONLY_DIGITAL):
             return InfoOnlyDigital(json_control, room_uuid, cat_uuid)
-            
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_FRONIUS):
+        
+        elif(control_type == CONTROL_TYPE_TEXTSTATE):
+            return TextState(json_control, room_uuid, cat_uuid)
+           
+        elif(control_type == CONTROL_TYPE_FRONIUS):
             return Fronius(json_control, room_uuid, cat_uuid)
             
-        elif(str(json_control[CONTROL_TYPE]).lower() == CONTROL_TYPE_INTERCOM):
+        elif(control_type == CONTROL_TYPE_INTERCOM):
             return Intercom(json_control, room_uuid, cat_uuid)
         
         raise ValueError("Type is invalid")
@@ -441,23 +459,22 @@ class ControlFactory:
 class Switch(Control):
     def __init__(self, json_control, room_uuid, cat_uuid):     
         Control.__init__(self, json_control, room_uuid, cat_uuid)
-        self._status = CONTROL_SWITCH_STATUS_OFF
-        self._logger = logging.getLogger('Switch')
-        
+        self._status = CONTROL_STATUS_OFF
+          
     def get_ok_command(self):
-        if(self._status == CONTROL_SWITCH_STATUS_OFF):
-           new_status = CONTROL_SWITCH_STATUS_ON
+        if(self._status == CONTROL_STATUS_OFF):
+           new_status = CONTROL_STATUS_ON
         else:   
-           new_status = CONTROL_SWITCH_STATUS_OFF        
+           new_status = CONTROL_STATUS_OFF        
            
         return self._get_command(new_status)
         
     def get_control_entry_components(self, control_list_left_pos, control_list_width):    
         res = self._get_control_entry_component_label(control_list_left_pos)
         
-        left_position = control_list_left_pos + 25
+        left_position = control_list_left_pos
         
-        if(self._status == CONTROL_SWITCH_STATUS_OFF):
+        if(self._status == CONTROL_STATUS_OFF):
             backgroundcolor = COLOR_HEX_WHITE
             frontcolor = COLOR_HEX_DARKGREY
             left = left_position + 6
@@ -473,12 +490,12 @@ class Switch(Control):
         
     def update_state(self, uuid_state, value):
         if(self._states['active'] == uuid_state):
-           if((value == 0.0) and (self._status != CONTROL_SWITCH_STATUS_OFF)):
-                self._status = CONTROL_SWITCH_STATUS_OFF   
+           if((value == 0.0) and (self._status != CONTROL_STATUS_OFF)):
+                self._status = CONTROL_STATUS_OFF   
                 return True
                 
-           elif((value != 0.0) and (self._status != CONTROL_SWITCH_STATUS_ON)):
-                self._status = CONTROL_SWITCH_STATUS_ON
+           elif((value != 0.0) and (self._status != CONTROL_STATUS_ON)):
+                self._status = CONTROL_STATUS_ON
                 return True
                    
         return False
@@ -497,7 +514,7 @@ class PushButton(Control):
         png = image_collection.get_pushbutton_image()
     
         res = self._get_control_entry_component_label(control_list_left_pos)
-        res.append(MultiContentEntryPixmapAlphaBlend(pos = (control_list_left_pos+25, 5), size = (40, 40), png = png))
+        res.append(MultiContentEntryPixmapAlphaBlend(pos = (control_list_left_pos, 5), size = (40, 40), png = png))
         yield res 
         
 class Dimmer(Control):
@@ -537,7 +554,7 @@ class Dimmer(Control):
         
     def get_control_entry_components(self, control_list_left_pos, control_list_width):
         res = self._get_control_entry_component_label(control_list_left_pos)
-        res.append(MultiContentEntryProgress(pos = (control_list_left_pos-15, 5), size = (120, 40), percent = self._value))  
+        res.append(MultiContentEntryProgress(pos = (control_list_left_pos, 5), size = (120, 40), percent = self._value))  
         yield res
         
     def update_state(self, uuid_state, value):
@@ -558,10 +575,10 @@ class Jalousie(Control):
         self._position = 0.0;
     
     def get_green_command(self):
-        return self._get_command(CONTROL_JALOUSIE_UP)          
+        yield self._get_command(CONTROL_JALOUSIE_UP)          
         
     def get_red_command(self):
-        return self._get_command(CONTROL_JALOUSIE_DOWN)              
+        yield self._get_command(CONTROL_JALOUSIE_DOWN)              
     
     def get_control_entry_components(self, control_list_left_pos, control_list_width):
         up_png = image_collection.get_up_image()
@@ -592,17 +609,41 @@ class Jalousie(Control):
         
     def get_states(self):
         yield self._states['position']    
-        
 
+class CentralJalousie(Control):
+    def __init__(self, json_control, room_uuid, cat_uuid):     
+        Control.__init__(self, json_control, room_uuid, cat_uuid)
+        self._controls = []
+        
+        for control in json_control['details']['controls']:
+            self._controls.append(control['uuid'])   
+        
+    def get_green_command(self):
+        for control in self._controls:
+            yield self._get_command(CONTROL_JALOUSIE_UP, control)          
+        
+    def get_red_command(self):
+        for control in self._controls:
+            yield self._get_command(CONTROL_JALOUSIE_DOWN, control)          
+            
+    def get_control_entry_components(self, control_list_left_pos, control_list_width):       
+        up_png = image_collection.get_up_image()
+        down_png = image_collection.get_down_image()
+        
+        res = self._get_control_entry_component_label(control_list_left_pos)
+        res.append(MultiContentEntryPixmapAlphaBlend(pos = (control_list_left_pos, 5), size = (40, 40), png = up_png))         
+        res.append(MultiContentEntryPixmapAlphaBlend(pos = (control_list_left_pos+50, 5), size = (40, 40), png = down_png))                 
+        yield res
+        
 class UpDownDigital(Control):
     def __init__(self, json_control, room_uuid, cat_uuid):     
         Control.__init__(self, json_control, room_uuid, cat_uuid)
 
     def get_green_command(self):
-        return self._get_command(CONTROL_UPDOWNDIGITAL_PULSEUP)          
+        yield self._get_command(CONTROL_UPDOWNDIGITAL_PULSEUP)          
         
     def get_red_command(self):
-        return self._get_command(CONTROL_UPDOWNDIGITAL_PULSEDOWN) 
+        yield self._get_command(CONTROL_UPDOWNDIGITAL_PULSEDOWN) 
             
     def get_control_entry_components(self, control_list_left_pos, control_list_width):       
         up_png = image_collection.get_up_image()
@@ -618,10 +659,10 @@ class LeftRightDigital(Control):
         Control.__init__(self, json_control, room_uuid, cat_uuid)
 
     def get_green_command(self):
-        return self._get_command(CONTROL_LEFTRIGHTDIGITAL_RIGHT)  #Bug left and right seems to be exchanged      
+        yield self._get_command(CONTROL_LEFTRIGHTDIGITAL_RIGHT)  #Bug left and right seems to be exchanged      
         
     def get_red_command(self):
-        return self._get_command(CONTROL_LEFTRIGHTDIGITAL_LEFT)  #Bug left and right seems to be exchanged
+        yield self._get_command(CONTROL_LEFTRIGHTDIGITAL_LEFT)  #Bug left and right seems to be exchanged
         
     def get_control_entry_components(self, control_list_left_pos, control_list_width):       
         left_png = image_collection.get_left_image()
@@ -635,47 +676,52 @@ class LeftRightDigital(Control):
 class ColorPicker(Control):
     def __init__(self, json_control, room_uuid, cat_uuid):     
         Control.__init__(self, json_control, room_uuid, cat_uuid)
-        self._color_index = CONTROL_COLORPICKER_OFF_INDEX 
-        self._colorlist = ['000000000', '255000000', '255255000','000255000', '000000255', '255000255', '000255255']
-        self._color = self._colorlist[CONTROL_COLORPICKER_OFF_INDEX]
-              
-    def get_red_command(self):
-        self._color_index = CONTROL_COLORPICKER_OFF_INDEX
-        return self._get_command('setfav/color/{}#'.format(self._colorlist[self._color_index])) 
-        
-    def get_left_command(self):
-        if(self._color_index == CONTROL_COLORPICKER_OFF_INDEX):
-            return None
+        self._rgb = [0, 0, 0]
        
-        self._color_index -= 1;
-       
-        return self._get_command(self._colorlist[self._color_index])
-     
-    def get_right_command(self): 
-        if(self._color_index == len(self._colorlist) -1):
-            return None
-        
-        self._color_index += 1;
-        
-        return self._get_command(self._colorlist[self._color_index])
-                
     def get_control_entry_components(self, control_list_left_pos, control_list_width): 
         res = self._get_control_entry_component_label(control_list_left_pos)
         
-        colorhex = "%02X%02X%02X" % (int(self._color[6:9]), int(self._color[3:6]), int(self._color[0:3]))
+        colorhex = "%02X%02X%02X" % (self._rgb[0], self._rgb[1], self._rgb[2])
+        
         res.append(MultiContentEntryText(pos = (control_list_left_pos-15, 5), size = (120, 40), backcolor = int(colorhex,16), backcolor_sel = int(colorhex,16)))        
         yield res
+                
+    def hsv2rgb(self, h,s,v):
+        rgb = colorsys.hsv_to_rgb(h,s,v)
+        return tuple(round(i * 255) for i in rgb)
         
     def update_state(self, uuid_state, value): 
+        value = value[:-1]
+        value = value[4:]
         if(uuid_state == self._states['color']):
-            if(self._color != str(value)[:str(value).find('.')].zfill(9)):
-                self._color = str(value)[:str(value).find('.')].zfill(9)               
-                return True
+            h = float(value.split(',')[0])/360
+            s = float(value.split(',')[1])/100
+            v = float(value.split(',')[2])/100
+            rgb = self.hsv2rgb(h, s, v)
+        
+            if(self._rgb != rgb):
+                self._rgb = rgb               
+            return True
         
         return False 
         
     def get_states(self):
-        yield self._states['color']        
+        yield self._states['color']
+
+    def get_ok_command(self):      
+        if(self._rgb == (0.0, 0.0, 0.0)):
+           new_status = CONTROL_STATUS_ON
+        else:   
+           new_status = CONTROL_STATUS_OFF        
+           
+        return self._get_command(new_status)
+
+class ColorPicker2(ColorPicker):
+    def __init__(self, json_control, room_uuid, cat_uuid):     
+        ColorPicker.__init__(self, json_control, room_uuid, cat_uuid)
+    
+    def get_ok_command(self):      
+        return None
         
 class InfoOnlyAnalog(Control):
     def __init__(self, json_control, room_uuid, cat_uuid):     
@@ -730,31 +776,40 @@ class InfoOnlyDigital(Control):
 
         if(self._text is not None):
             if(self._value == 0.0):
-                text = str(self._text['off'])
-                color =  self._color['off'][1:] 
+                text = str(self._text[CONTROL_STATUS_OFF])
+                color =  self._color[CONTROL_STATUS_OFF][1:] 
             else:
-                text = str(self._text['on'])
-                color = self._color['on'][1:] 
+                text = str(self._text[CONTROL_STATUS_ON])
+                color = self._color[CONTROL_STATUS_ON][1:] 
             
             res.append(MultiContentEntryText(pos = (control_list_left_pos, 13), size = (control_list_width-control_list_left_pos, 40), flags = RT_HALIGN_LEFT, text = text, color = int(color,16), color_sel = int(color,16)))        
         
         elif(self._image is not None):
             if(self._value == 0.0):
-                file_name_path = "{}/{}/{}.{}".format(plugin_path, IMAGES_TEMP_FILENAME, self._image['off'], IMAGE_TYPE_PNG)
+                file_name_path = "{}/{}/{}".format(plugin_path, IMAGES_TEMP_FILENAME, self._image[CONTROL_STATUS_OFF])
+                color = self._image['offColor']
             else:
-                file_name_path = "{}/{}/{}.{}".format(plugin_path, IMAGES_TEMP_FILENAME, self._image['on'], IMAGE_TYPE_PNG)
+                file_name_path = "{}/{}/{}".format(plugin_path, IMAGES_TEMP_FILENAME, self._image[CONTROL_STATUS_ON])
+                color = self._image['onColor']
               
+            #Change color 
+            with open(file_name_path, "rb+") as file:
+                binary = file.read()
+                binary = re.sub('<path fill=".*?"', '<path fill="{}" '.format(color), binary) 
+                file.seek(0)
+                file.write(binary)
+                        
             png = LoadPixmap(file_name_path)
         
-            res.append(MultiContentEntryPixmapAlphaBlend(pos = (control_list_left_pos+28, 5), size = (40, 40), png = png))
+            res.append(MultiContentEntryPixmapAlphaBlend(pos = (control_list_left_pos, 5), size = (40, 40), png = png))
         yield res
         
     def needs_images(self):
         return (self._image is not None)
      
     def get_images(self):
-        yield "{}.{}".format(self._image['on'], IMAGE_TYPE_PNG)
-        yield "{}.{}".format(self._image['off'], IMAGE_TYPE_PNG)
+        yield self._image[CONTROL_STATUS_ON]
+        yield self._image[CONTROL_STATUS_OFF]
         
     def update_state(self, uuid_state, value): 
         if(uuid_state == self._states['active']):
@@ -766,72 +821,79 @@ class InfoOnlyDigital(Control):
         
     def get_states(self):
         yield self._states['active']
+
+class TextState(Control):
+    def __init__(self, json_control, room_uuid, cat_uuid):     
+        Control.__init__(self, json_control, room_uuid, cat_uuid)
+        self._value = None
+        self._logger = logging.getLogger('TextState')
+            
+    def get_control_entry_components(self, control_list_left_pos, control_list_width): 
+        res = self._get_control_entry_component_label(control_list_left_pos)
+        res.append(MultiContentEntryText(pos = (control_list_left_pos, 13), size = (control_list_width-control_list_left_pos, 40), flags = RT_HALIGN_LEFT, text = self._value))        
+        yield res
+                
+    def update_state(self, uuid_state, value): 
+        if(uuid_state == self._states['textAndIcon']):
+            if(self._value != value):
+                self._value = value
+                return True
+                
+        return False
+        
+    def get_states(self):
+        yield self._states['textAndIcon']
         
 class Fronius(Control):
     def __init__(self, json_control, room_uuid, cat_uuid):     
         Control.__init__(self, json_control, room_uuid, cat_uuid)
         #prod_curr
         self._uuid_prod_curr = None
-        self._name_prod_curr = None
-        self._format_prod_curr = None
+        self._name_prod_curr = 'Produktion aktuell'
+        self._format = '%.3f kW'
+        self._format_qty = '%.3f kWh'
         self._prod_curr = None
         #cons_curr
         self._uuid_cons_curr = None
-        self._name_cons_curr = None
-        self._format_cons_curr = None
+        self._name_cons_curr = 'Leistung aktuell'
         self._cons_curr = None
         #prod_curr_day
         self._uuid_prod_curr_day = None
-        self._name_prod_curr_day = None
+        self._name_prod_curr_day = 'Produktion heute'
         self._prod_curr_day = None
         #cons_curr_day
         self._uuid_cons_curr_day = None
-        self._name_cons_curr_day = None
+        self._name_cons_curr_day = 'Bezug heute'
         self._cons_curr_day = None
         #prod_curr_month
         self._uuid_prod_curr_month = None
-        self._name_prod_curr_month = None
+        self._name_prod_curr_month = 'Produktion aktuelles Monat'
         self._prod_curr_month = None
         #prod_curr_year
         self._uuid_prod_curr_year = None
-        self._name_prod_curr_year = None
+        self._name_prod_curr_year = 'Produktion aktuelles Jahr'
         self._prod_curr_year = None
         #prod_total
         self._uuid_prod_total = None
-        self._name_prod_total = None
+        self._name_prod_total = 'Produktion gesamt'
         self._prod_total = None
         
-        self._uuid_prod_curr = json_control['states']['prodCurr']
-        self._uuid_cons_curr = json_control['states']['consCurr']
-        self._uuid_prod_curr_day = json_control['states']['prodCurrDay']
-        self._uuid_cons_curr_day = json_control['states']['consCurrDay']
-        self._uuid_prod_curr_month = json_control['states']['prodCurrMonth']
-        self._uuid_prod_curr_year = json_control['states']['prodCurrYear']
-        self._uuid_prod_total = json_control['states']['prodTotal']
-
-
-        for option in json_control['statistic']['outputs']:
-            if option['uuid'] == self._uuid_prod_curr:
-                self._format_prod_curr = option ['format'].encode(ENCODING_UTF8)
-                self._name_prod_curr = option['name'].encode(ENCODING_UTF8) + ' aktuell'
-                self._name_prod_curr_day = option['name'].encode(ENCODING_UTF8) + ' heute'
-                self._name_prod_curr_month = option['name'].encode(ENCODING_UTF8) + ' aktuelles Monat'
-                self._name_prod_curr_year = option['name'].encode(ENCODING_UTF8) + ' aktuelles Jahr'
-                self._name_prod_total = option['name'].encode(ENCODING_UTF8) + ' gesamt'
-                
-            elif option['uuid'] == self._uuid_cons_curr:
-                self._format_cons_curr = option ['format'].encode(ENCODING_UTF8)
-                self._name_cons_curr = option['name'].encode(ENCODING_UTF8) + ' aktuell'
-                self._name_cons_curr_day = option['name'].encode(ENCODING_UTF8) + ' heute'
-                                             
-    def _get_control_entry_component(self, control_list_left_pos, name, value, format):
+        self._uuid_prod_curr = json_control[CONTROL_STATES]['prodCurr']
+        self._uuid_cons_curr = json_control[CONTROL_STATES]['consCurr']
+        self._uuid_prod_curr_day = json_control[CONTROL_STATES]['prodCurrDay']
+        self._uuid_cons_curr_day = json_control[CONTROL_STATES]['consCurrDay']
+        self._uuid_prod_curr_month = json_control[CONTROL_STATES]['prodCurrMonth']
+        self._uuid_prod_curr_year = json_control[CONTROL_STATES]['prodCurrYear']
+        self._uuid_prod_total = json_control[CONTROL_STATES]['prodTotal']
+         
+    def _get_control_entry_component(self, control_list_left_pos, control_list_width, name, value, format):
         value_str = ''
         
         if(value is not None):
             value_str = str(format) % value 
               
         res = self._get_control_entry_component_label(control_list_left_pos, name)
-        res.append(MultiContentEntryText(pos = (control_list_left_pos, 13), size = (120, 40), flags = RT_HALIGN_LEFT, text = value_str))        
+        res.append(MultiContentEntryText(pos = (control_list_left_pos, 13), size = (control_list_width, 40), flags = RT_HALIGN_LEFT, text = value_str))        
                
         return res
     
@@ -842,7 +904,6 @@ class Fronius(Control):
         froniuscons_png = image_collection.get_froniuscons_image()
 
         cons_curr_val = 0
-        cons_curr_str = ''
         prod_curr_val = 0
         prod_curr_str = ''
         cons_str = ''
@@ -851,11 +912,10 @@ class Fronius(Control):
         
         if(self._cons_curr is not None):
             cons_curr_val = self._cons_curr
-            cons_curr_str = str(self._format_cons_curr) % self._cons_curr
 
         if(self._prod_curr is not None):
             prod_curr_val = self._prod_curr
-            prod_curr_str = str(self._format_prod_curr) % self._prod_curr
+            prod_curr_str = str(self._format) % self._prod_curr
             if(prod_curr_val > 0):
                 prod_str = '< {} <'.format(prod_curr_str)
 
@@ -863,7 +923,7 @@ class Fronius(Control):
             cons_val = self._cons_curr - self._prod_curr
             if(cons_val < 0):
                 cons_val *= -1
-            cons_val = str(self._format_prod_curr) % cons_val
+            cons_val = str(self._format) % cons_val
             
         if(cons_curr_val < prod_curr_val):
             cons_str = '< {} <'.format(cons_val)
@@ -879,12 +939,12 @@ class Fronius(Control):
         res.append(MultiContentEntryPixmapAlphaBlend(pos = (control_list_left_pos + 350, 5), size = (40, 40), png = froniusprod_png))         
         yield res
 
-        yield self._get_control_entry_component(control_list_left_pos, self._name_cons_curr, self._cons_curr, self._format_cons_curr)        
-        yield self._get_control_entry_component(control_list_left_pos, self._name_prod_curr_day, self._prod_curr_day, self._format_prod_curr)
-        yield self._get_control_entry_component(control_list_left_pos, self._name_prod_curr_month, self._prod_curr_month, self._format_prod_curr)
-        yield self._get_control_entry_component(control_list_left_pos, self._name_prod_curr_year, self._prod_curr_year, self._format_prod_curr)
-        yield self._get_control_entry_component(control_list_left_pos, self._name_prod_total, self._prod_total, self._format_prod_curr)        
-        yield self._get_control_entry_component(control_list_left_pos, self._name_cons_curr_day, self._cons_curr_day, self._format_cons_curr) 
+        yield self._get_control_entry_component(control_list_left_pos, control_list_width, self._name_cons_curr, self._cons_curr, self._format)        
+        yield self._get_control_entry_component(control_list_left_pos, control_list_width, self._name_prod_curr_day, self._prod_curr_day, self._format_qty)
+        yield self._get_control_entry_component(control_list_left_pos, control_list_width, self._name_prod_curr_month, self._prod_curr_month, self._format_qty)
+        yield self._get_control_entry_component(control_list_left_pos, control_list_width, self._name_prod_curr_year, self._prod_curr_year, self._format_qty)
+        yield self._get_control_entry_component(control_list_left_pos, control_list_width, self._name_prod_total, self._prod_total, self._format_qty)        
+        yield self._get_control_entry_component(control_list_left_pos, control_list_width, self._name_cons_curr_day, self._cons_curr_day, self._format_qty) 
                 
     def update_state(self, uuid_state, value): 
         if(uuid_state == self._uuid_prod_curr):
@@ -1001,8 +1061,7 @@ class Intercom(Control):
                 request.add_header("Authorization", "Basic %s" % base64string)
                 self._logger.debug('Basic auth: {}'.format(base64string))
 
-
-            #resp = urllib2.urlopen(self._alert_image, timeout=1).read()       
+      
             resp = urllib2.urlopen(request, timeout=1).read()
 
             myfile = open(self._image_filename, 'wb')
@@ -1018,6 +1077,7 @@ class Miniserver:
         self._webSocketClient = webSocketClient
         self._config = config
         self._states = dict() 
+        self._logger = logging.getLogger('Miniserver')
         
         #check if local version of structur_file is up to date
         current_app_version = self._webSocketClient.get_app_version()
@@ -1038,7 +1098,6 @@ class Miniserver:
         
         if current_app_version != self._config.get_app_version():
             self._get_room_images()
-            self._get_cat_images()
             self._get_control_images()
             self._config.save_app_version(current_app_version)
             
@@ -1064,10 +1123,6 @@ class Miniserver:
     def _get_room_images(self):
         for room in self.rooms:
             self._get_image(room._image)
-
-    def _get_cat_images(self):
-        for cat in self.cats:
-            self._get_image(cat._image)
             
     def _get_control_images(self):
         for room in self.rooms:
@@ -1077,6 +1132,9 @@ class Miniserver:
                         self._get_image(image)
                 
     def _get_image(self, image_name):
+        if(image_name == ""):
+            return
+            
         image_filename = "{}/{}/{}".format(plugin_path, IMAGES_TEMP_FILENAME, image_name)
         
         #get image only if it does not exist
@@ -1084,6 +1142,7 @@ class Miniserver:
             return
         
         binary = self._webSocketClient.get_image(image_name)
+        binary = binary.replace('<path ', '<path fill="#FFFFFF" ')
         with open(image_filename, "wb") as file:
             file.write(binary)    
     
@@ -1093,7 +1152,7 @@ class Miniserver:
                 if(control.has_secured_details()):
                     control.set_secured_details(self._webSocketClient.get_secured_details(control._uuid_action))
                    
-    def send_comand(self, command):
+    def send_command(self, command):
         self._webSocketClient.send_command(command)
             
 class RoomSelection(Screen):
@@ -1140,17 +1199,15 @@ class RoomSelection(Screen):
     
     skin = """  <screen name="RoomSelection" position="center,center" size="{},{}" backgroundColor="#{}">
                 <eLabel backgroundColor="#{}" position="{},{}" size="{},{}" zPosition="1" />
-                <eLabel backgroundColor="#{}" position="{},{}" size="{}, {}" zPosition="2" />
                 <widget name="ms_name" position="{},{}" size="{},{}" font="Regular; {}" backgroundColor="#{}" zPosition="3" />
                 <widget name="roomname" position="{},{}" size="{},{}" font="Regular; {}" backgroundColor="#{}" zPosition="3" />
                 <widget name="room_list" position="{},{}" size="{},{}" scrollbarMode="showNever" backgroundColor="#{}" backgroundColorSelected="#{}" foregroundColor="#{}" />
                 <widget name="control_list" position="{},{}" size="{},{}" scrollbarMode="showNever" backgroundColor="#{}" backgroundColorSelected="#{}" foregroundColor="#{}" /> 
                 <widget name="control_intercom" position="{},{}" zPosition="1" size="{},{}" alphatest="on" /> 
                 </screen>""".format(scren_size_width, scren_size_height, COLOR_HEX_BLACK, 
-                                    COLOR_HEX_GREEN, caption_panel_position_x, caption_panel_position_y, caption_panel_position_witdh, caption_panel_position_height,
-                                    COLOR_HEX_BLACK, caption_panel_separator_position_x, caption_panel_position_y, caption_panel_separator_width, caption_panel_position_height,
-                                    ms_name_position_x, ms_name_position_y, ms_name_width, ms_name_height, ms_name_font_size, COLOR_HEX_GREEN,
-                                    room_name_position_x, room_name_position_y, room_name_width,room_name_height, room_name_font_size, COLOR_HEX_GREEN,
+                                    COLOR_HEX_GREEN, caption_panel_position_x, caption_panel_position_y + caption_panel_position_height-5, caption_panel_position_witdh, 5,
+                                    ms_name_position_x, ms_name_position_y, ms_name_width, ms_name_height-5, ms_name_font_size, COLOR_HEX_BLACK,
+                                    room_name_position_x, room_name_position_y, room_name_width,room_name_height-5, room_name_font_size, COLOR_HEX_BLACK,
                                     room_list_position_x, room_list_position_y, room_list_position_width, room_list_position_height, COLOR_HEX_DARKGREY, COLOR_HEX_GREY, COLOR_HEX_WRITING,
                                     control_list_position_x, control_list_position_y, control_list_width, control_list_height, COLOR_HEX_DARKGREY, COLOR_HEX_GREY, COLOR_HEX_WRITING,
                                     control_list_position_x, control_list_position_y, control_list_width, control_list_height,)
@@ -1281,7 +1338,7 @@ class RoomSelection(Screen):
         if self._ready == False:
             return
 
-            self[self.selectedList].pageDown()
+        self[self.selectedList].pageDown()
         
     def _get_selected_control(self):
         control_index = self[self.__CONTROL_LIST].getSelectionIndex()
@@ -1294,7 +1351,7 @@ class RoomSelection(Screen):
         if self.selectedList == self.__CONTROL_LIST:
             command = self._get_selected_control().get_right_command()
             if(command is not None):
-                self.__miniserver.send_comand(command)
+                self.__miniserver.send_command(command)
                                 
     def __left(self):
         if self._ready == False:
@@ -1303,25 +1360,25 @@ class RoomSelection(Screen):
         if self.selectedList == self.__CONTROL_LIST:
             command = self._get_selected_control().get_left_command()
             if(command is not None):
-                self.__miniserver.send_comand(command)
+                self.__miniserver.send_command(command)
                                 
     def __green(self):
         if self._ready == False:
             return
 
         if self.selectedList == self.__CONTROL_LIST:
-            command = self._get_selected_control().get_green_command()
-            if(command is not None):
-                self.__miniserver.send_comand(command)
+            for command in self._get_selected_control().get_green_command():
+                if(command is not None):
+                    self.__miniserver.send_command(command)
                                
     def __red(self):
         if self._ready == False:
             return
 
         if self.selectedList == self.__CONTROL_LIST:
-            command = self._get_selected_control().get_red_command()
-            if(command is not None):
-                self.__miniserver.send_comand(command)
+            for command in self._get_selected_control().get_red_command():
+                if(command is not None):
+                    self.__miniserver.send_command(command)
 
     def __yellow(self):
         if self._ready == False:
@@ -1330,7 +1387,7 @@ class RoomSelection(Screen):
         if self.selectedList == self.__CONTROL_LIST:
             command = self._get_selected_control().get_yellow_command()
             if(command is not None):
-                self.__miniserver.send_comand(command)
+                self.__miniserver.send_command(command)
                 
     def __blue(self):
         if self._ready == False:
@@ -1339,7 +1396,7 @@ class RoomSelection(Screen):
         if self.selectedList == self.__CONTROL_LIST:
             command = self._get_selected_control().get_blue_command()
             if(command is not None):
-                self.__miniserver.send_comand(command)
+                self.__miniserver.send_command(command)
                 
     def __set_control_list_enabled(self):
         self[self.__CONTROL_LIST].selectionEnabled(1)
@@ -1366,7 +1423,7 @@ class RoomSelection(Screen):
             else:
                 command = control.get_ok_command()
                 if(command is not None):
-                    self.__miniserver.send_comand(command)
+                    self.__miniserver.send_command(command)
                                     
     def __cancel(self):
         if self.selectedList == self.__CONTROL_LIST:            

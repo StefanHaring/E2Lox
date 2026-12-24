@@ -1,18 +1,10 @@
 #Imports - standard Pyhton library
 import hmac                        #Authentication
 from hashlib import sha1           #Authentication 
-from hashlib import md5
 import logging                     #Logging
 import select                      #Check if socket is readable
 import struct                      #Parsing structure
-import urllib2                     #Authentication 
-from Crypto import Random
-from Crypto.Cipher import AES
-from Crypto.PublicKey import RSA
-from Crypto.Cipher import PKCS1_v1_5 as Cipher_PKCS1_v1_5
-import urllib
 import json                        #Parsing JSON 
-import base64
 
 #Imports - websocket 
 from websocket import create_connection
@@ -22,8 +14,10 @@ CMD_GETPUBLICKEY = 'jdev/sys/getPublicKey'
 
 WS_BIN_HDR_STRUCT              = '<c c 2c I'
 WS_BIN_EV_DATA_STRUCT          = '<l H H 8s d'
+WS_BIN_EVTEXT_HDR_STRUCT      = '<l H H 8s l H H 8s L'
 
 WS_BIN_EV_DATA_LENGTH = 24
+WS_BIN_EV_TEXT_DATA_LENGTH = 36
 
 WS_DT_TEXT      = 0x00  #Textmessage
 WS_DT_FILE      = 0x01  #angeforderte Datei
@@ -31,15 +25,13 @@ WS_DT_EVENT     = 0x02  #Eventdaten
 WS_DT_EVENTTEXT = 0x03  #Texteventdaten
 WS_DT_DAYTIMER  = 0x04  #Schaltuhreventdaten
 
-WS_CMD_ENC                  = 'jdev/sys/enc/{}'
 WS_CMD_GETKEY2              = 'jdev/sys/getkey2/admin'
-WS_CMD_GETTOKEN             = 'jdev/sys/gettoken/' 
+WS_CMD_GETTOKEN             = 'jdev/sys/getjwt/' 
 WS_CMD_LOX_APP_VERSION      = 'jdev/sps/LoxAPPversion3'
 WS_CMD_ENABLE_STATUS_UPDATE = 'dev/sps/enablestatusupdate' 
 WS_CMD_STRUCTURE_FILE       = 'data/LoxAPP3.json'
 WS_CMD_CONTROL_COMMAND      = 'jdev/sps/io/{}'
 WS_CMD_SECURED_DETAILS      = 'jdev/sps/io/{}/securedDetails'
-WS_CMD_KEYEXCHANGE          = 'jdev/sys/keyexchange/{}'
 
 WS_RESPONSE_LL                = 'LL'
 WS_RESPONSE_ATTRIBUTE_CONTROL = 'control'
@@ -50,17 +42,6 @@ WS_RESPONSE_CODE_VALID        = 200
 TCP_TIMEOUT     = 5
 
 ENCODING_UTF8 = 'utf8'
-
-BLOCK_SIZE = 16  # Bytes
-pad_zeropadding = lambda s: s + (BLOCK_SIZE - len(s) % BLOCK_SIZE) * chr(0)
-
-class AESCipher:
-    def __init__( self, key, iv):
-        self._aes_cipher = AES.new(key, AES.MODE_CBC, iv)
-
-    def encrypt( self, raw ):
-        raw = pad_zeropadding(raw)
-        return self._aes_cipher.encrypt(raw)
 
 class WebSocketClientException(Exception):
     def __init__(self, msg = ''):
@@ -74,33 +55,15 @@ class WebSocketClient:
         self._connection_configuration = connection_configuration 
          
         self._ws = None
-        self._publickey = ''
         self._key  = ''
         self._salt = ''
-        self._aes_key = ''
-        self._aes_iv = ''
-        self._aes_cipher = None     
         self.connect()
         self._on_status_update = on_status_update        
         
     def connect(self):
         try:          
-            
-            #Get Public Key
-            self._get_public_key()
-            
-            #Generate AES key and iv 
-            self._aes_key = self._generate_aes_key()
-            self._aes_iv = self._generate_aes_iv()
-        
-            #Generate session key
-            sessionkey = self._generate_session_key() 
-
             #Create WebSocket             
             self._ws = create_connection("ws://{}:{}/ws/rfc6455".format(self._connection_configuration.ipaddress, self._connection_configuration.port))
-
-            #Key exchange
-            self.write_websocket_msg_waited(WS_CMD_KEYEXCHANGE.format(sessionkey))            
 
             #Get auth key and salt 
             self._get_auth_key_and_salt()
@@ -108,13 +71,10 @@ class WebSocketClient:
             #Hash user and password 
             hmac = self._hash_pw(self._key, self._salt, self._connection_configuration.username, self._connection_configuration.password)
 
-            #Generate AES cipher
-            self._aes_cipher = AESCipher(self._aes_key, self._aes_iv)
-
             #Request token
             message = WS_CMD_GETTOKEN + hmac + "/{}/2/0edfc5f9a-df3f-4cad-9dddcdc42c732be2/nodeloxwsapi".format(self._connection_configuration.username) 
                                     		        
-            self.write_encrypted_websocket_waited(message)
+            self.write_websocket_msg_waited(message)
 
         except:
             self._connection_error('Socket connect failed!')
@@ -123,53 +83,19 @@ class WebSocketClient:
         pwhash = sha1('{}:{}'.format(pw, salt)).hexdigest().upper()
         return hmac.new(key, '{}:{}'.format(
                user, pwhash), sha1).hexdigest().upper()
-
-    def _get_public_key(self):
-        resp = urllib2.urlopen('http://{}:{}/{}'.format(self._connection_configuration.ipaddress, self._connection_configuration.port, CMD_GETPUBLICKEY)).read()
-        self._publickey = self._parse_response(CMD_GETPUBLICKEY, resp)
-        self._publickey = self._publickey.replace('CERTIFICATE', 'PUBLIC KEY')
-        self._publickey = self._publickey.replace('BEGIN PUBLIC KEY-----', 'BEGIN PUBLIC KEY-----\n')
-        self._publickey = self._publickey.replace('-----END PUBLIC KEY', '\n-----END PUBLIC KEY')
                    
     def _get_auth_key_and_salt(self):
         value = self.write_websocket_msg_waited(WS_CMD_GETKEY2)
         self._key = value['key'].decode('hex')
         self._salt = value['salt']
-      
-    def _generate_aes_iv(self):
-        return Random.get_random_bytes(16)
-        
-    def _generate_aes_key(self):
-        return md5('1234'.encode('utf8')).hexdigest()
-        
-    def _generate_session_key(self):
-        cipher = Cipher_PKCS1_v1_5.new(RSA.importKey(self._publickey))
-        enc_session_key = cipher.encrypt(self._aes_key + b':' + self._aes_iv)
-        return base64.b64encode(enc_session_key)
-                          
+                                        
     def close(self):
         if(self._ws is not None):
             self._ws.close()
-                                        
-    def write_encrypted_websocket_msg(self, msg):
-        message = 'salt/{}/{}'.format(self._salt, msg)
-
-        aesmessage = self._aes_cipher.encrypt(message)
-                        
-        aesmessage = base64.b64encode(aesmessage)
-        aesmessage = urllib.quote(aesmessage.encode("utf-8"))
-        self.write_websocket_msg(WS_CMD_ENC.format(aesmessage))
-
         
     def write_websocket_msg(self, msg):
+        self._logger.debug('write_websocket_msg: <{}>'.format(msg))   
         self._ws.send(msg)
-
-    def write_encrypted_websocket_waited(self, msg):
-        self._logger.debug('write_encrypted_websocket_waited: <{}>'.format(msg))
-
-        self.write_encrypted_websocket_msg(msg)
-        resp = self._read_msg_waited()
-        return self._parse_response(msg, resp)        
 
     def write_websocket_msg_waited(self, msg):
         self.write_websocket_msg(msg)
@@ -246,8 +172,6 @@ class WebSocketClient:
             header_data = struct.unpack_from(WS_BIN_HDR_STRUCT, header_data_array, 0)
                         
             content_data_array = self._ws.recv()
-            
-            self._logger.debug('Read msg internal: Message received: <{}>'.format, content_data_array)
                         
             #Text received
             if(int(header_data[1].encode('hex'), 16) == WS_DT_TEXT):
@@ -258,34 +182,65 @@ class WebSocketClient:
             if(int(header_data[1].encode('hex'), 16) == WS_DT_FILE):
                 return content_data_array 
                
-            #Event received
+            #Value Event received
             elif(int(header_data[1].encode('hex'), 16) == WS_DT_EVENT): 
                 index = 0
                 while index < header_data[4] / WS_BIN_EV_DATA_LENGTH:
                     #Convert string to struct-array
                     event_data = struct.unpack_from(WS_BIN_EV_DATA_STRUCT, content_data_array, index * WS_BIN_EV_DATA_LENGTH)
 
-                    # calculate UUID
-                    uuid1 = hex(event_data[0])
-                    uuid1 = uuid1[2:len(uuid1)].zfill(8)
-
-                    uuid2 = hex(event_data[1])
-                    uuid2 = uuid2[2:len(uuid2)].zfill(4)
-
-                    uuid3 = hex(event_data[2])
-                    uuid3 = uuid3[2:len(uuid3)].zfill(4)
-
-                    uuid4 = event_data[3].encode('hex')
-
-                    eventUUID = "-".join([uuid1, uuid2, uuid3, uuid4])
+                    #Calculate UUID
+                    eventUUID = self._get_uuid(event_data[0], event_data[1], event_data[2], event_data[3])
                     
-                    # Get event value
+                    #Get event value
                     eventValue = event_data[4]
                     index += 1  
 
                     if(self._on_status_update is not None):
-                        self._on_status_update(eventUUID, eventValue)    
-                
+                        self._on_status_update(eventUUID, eventValue) 
+            
+            #Text event received
+            elif(int(header_data[1].encode('hex'), 16) == WS_DT_EVENTTEXT):
+                index = 0
+                while index < header_data[4]:
+                    #Convert string to struct-array
+                    event_data = struct.unpack_from(WS_BIN_EVTEXT_HDR_STRUCT, content_data_array, index)
+            
+                    #Calculate UUID
+                    eventUUID = self._get_uuid(event_data[0], event_data[1], event_data[2], event_data[3])
+
+                    #Calculate UUID Icon
+                    eventUUIDIcon = self._get_uuid(event_data[4], event_data[5], event_data[6], event_data[7])
+                    
+                    index += WS_BIN_EV_TEXT_DATA_LENGTH
+                    
+                    # Get event value
+                    eventDataLength = 0
+                    if event_data[8] is not None:
+                        eventDataLength = event_data[8]
+
+                    eventValue = content_data_array[index:index+eventDataLength]
+                    index += eventDataLength
+                    if index%4 != 0:
+                        index += (4-index%4)
+                    
+                    if(self._on_status_update is not None):
+                        self._on_status_update(eventUUID, eventValue) 
+
+    def _get_uuid(self, uuid1, uuid2, uuid3, uuid4):
+        uuid1 = hex(uuid1)
+        uuid1 = uuid1[2:len(uuid1)].zfill(8)
+
+        uuid2 = hex(uuid2)
+        uuid2 = uuid2[2:len(uuid2)].zfill(4)
+
+        uuid3 = hex(uuid3)
+        uuid3 = uuid3[2:len(uuid3)].zfill(4)
+
+        uuid4 = uuid4.encode('hex')
+
+        return "-".join([uuid1, uuid2, uuid3, uuid4])
+    
     def execute(self):
         while (True):
             if(self._read_msg_internal(0, False) is None):
